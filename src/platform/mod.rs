@@ -816,9 +816,9 @@ macro_rules! __cpal_select_host_name {
 mod platform_impl {
     #[cfg(feature = "jack")]
     use super::JackHost;
-    #[cfg(feature = "alsa")]
+    #[cfg(all(feature = "alsa", not(target_os = "freebsd")))]
     use crate::host::alsa::Host as AlsaHost;
-    #[cfg(not(feature = "alsa"))]
+    #[cfg(not(all(feature = "alsa", not(target_os = "freebsd"))))]
     use crate::host::null::Host as NullHost;
     #[cfg(feature = "pipewire")]
     use crate::host::pipewire::Host as PipeWireHost;
@@ -828,8 +828,8 @@ mod platform_impl {
         #[cfg(feature = "pipewire")] PipeWire => PipeWireHost,
         #[cfg(feature = "pulseaudio")] PulseAudio => PulseAudioHost,
         #[cfg(feature = "jack")] Jack "JACK" => JackHost,
-        #[cfg(feature = "alsa")] Alsa "ALSA" => AlsaHost,
-        #[cfg(not(feature = "alsa"))] Null => NullHost,
+        #[cfg(all(feature = "alsa", not(target_os = "freebsd")))] Alsa "ALSA" => AlsaHost,
+        #[cfg(not(all(feature = "alsa", not(target_os = "freebsd"))))] Null => NullHost,
         #[cfg(feature = "custom")] Custom => super::CustomHost,
     );
 
@@ -847,9 +847,9 @@ mod platform_impl {
                 return host.into();
             }
         }
-        #[cfg(not(feature = "alsa"))]
+        #[cfg(not(all(feature = "alsa", not(target_os = "freebsd"))))]
         return NullHost.into();
-        #[cfg(feature = "alsa")]
+        #[cfg(all(feature = "alsa", not(target_os = "freebsd")))]
         AlsaHost::new()
             .expect("the default host should always be available")
             .into()
