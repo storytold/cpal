@@ -3,13 +3,13 @@ use std::{
     fmt,
     hash::{Hash, Hasher},
     mem::discriminant,
-    sync::mpsc,
+    sync::{mpsc, Arc},
     time::Duration,
 };
 
 mod request;
 use pulseaudio::protocol;
-use request::wait;
+use request::{wait, StreamRequests};
 
 mod stream;
 
@@ -127,6 +127,7 @@ impl From<pulseaudio::ClientError> for Error {
 /// A Host for connecting to the popular PulseAudio and PipeWire (via
 /// pipewire-pulse) audio servers on linux.
 pub struct Host {
+    requests: Arc<StreamRequests>,
     client: pulseaudio::Client,
 }
 
@@ -153,7 +154,10 @@ impl Host {
             })
             .and_then(|r| r.map_err(Error::from))?;
 
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            requests: Arc::new(StreamRequests::new()),
+        })
     }
 }
 
@@ -175,10 +179,12 @@ impl HostTrait for Host {
             .into_iter()
             .map(|sink_info| Device::Sink {
                 client: self.client.clone(),
+                requests: self.requests.clone(),
                 info: sink_info,
             })
             .chain(sources.into_iter().map(|source_info| Device::Source {
                 client: self.client.clone(),
+                requests: self.requests.clone(),
                 info: source_info,
             }))
             .collect::<Vec<_>>()
@@ -195,6 +201,7 @@ impl HostTrait for Host {
 
         Some(Device::Source {
             client: self.client.clone(),
+            requests: self.requests.clone(),
             info: source_info,
         })
     }
@@ -209,6 +216,7 @@ impl HostTrait for Host {
 
         Some(Device::Sink {
             client: self.client.clone(),
+            requests: self.requests.clone(),
             info: sink_info,
         })
     }
@@ -218,10 +226,12 @@ impl HostTrait for Host {
 #[derive(Debug, Clone)]
 pub enum Device {
     Sink {
+        requests: Arc<StreamRequests>,
         client: pulseaudio::Client,
         info: protocol::SinkInfo,
     },
     Source {
+        requests: Arc<StreamRequests>,
         client: pulseaudio::Client,
         info: protocol::SourceInfo,
     },
@@ -327,7 +337,12 @@ impl DeviceTrait for Device {
         D: FnMut(&Data, &InputCallbackInfo) + Send + 'static,
         E: FnMut(Error) + Send + 'static,
     {
-        let Device::Source { client, info } = self else {
+        let Device::Source {
+            client,
+            requests,
+            info,
+        } = self
+        else {
             return Err(Error::with_message(
                 ErrorKind::UnsupportedOperation,
                 "Device does not support input",
@@ -383,6 +398,7 @@ impl DeviceTrait for Device {
         let client = client.clone();
         let stream = stream::Stream::new_record(
             client,
+            requests.clone(),
             params,
             data_callback,
             error_callback,
@@ -404,7 +420,12 @@ impl DeviceTrait for Device {
         D: FnMut(&mut Data, &OutputCallbackInfo) + Send + 'static,
         E: FnMut(Error) + Send + 'static,
     {
-        let Device::Sink { client, info } = self else {
+        let Device::Sink {
+            client,
+            requests,
+            info,
+        } = self
+        else {
             return Err(Error::with_message(
                 ErrorKind::UnsupportedOperation,
                 "Device does not support output",
@@ -462,6 +483,7 @@ impl DeviceTrait for Device {
         let client = client.clone();
         let stream = stream::Stream::new_playback(
             client,
+            requests.clone(),
             params,
             data_callback,
             error_callback,

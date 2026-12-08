@@ -1,11 +1,17 @@
 use std::{
     future::Future,
-    sync::{mpsc, Arc},
+    pin::Pin,
+    sync::{mpsc, Arc, Mutex, Weak},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
 
 use futures::task::{waker_ref, ArcWake};
+use futures::{
+    channel::oneshot,
+    future::{select, Shared},
+    FutureExt,
+};
 use pulseaudio::{protocol::PulseError, ClientError};
 
 struct WakeRequest(mpsc::SyncSender<()>);
@@ -22,26 +28,124 @@ pub(super) fn wait<T>(
     request: impl Future<Output = Result<T, ClientError>>,
     timeout: Duration,
 ) -> Result<T, ClientError> {
+    poll_for(std::pin::pin!(request), timeout)
+        .unwrap_or(Err(ClientError::ServerError(PulseError::Timeout)))
+}
+
+/// Stop polling at the deadline without cancelling the caller's future.
+fn poll_for<F: Future>(mut request: Pin<&mut F>, timeout: Duration) -> Option<F::Output> {
     let start = Instant::now();
     let (sender, receiver) = mpsc::sync_channel(1);
     let wake = Arc::new(WakeRequest(sender));
     let waker = waker_ref(&wake);
     let mut context = Context::from_waker(&waker);
-    let mut request = std::pin::pin!(request);
     loop {
         if let Poll::Ready(reply) = request.as_mut().poll(&mut context) {
-            return reply;
+            return Some(reply);
         }
         let remaining = timeout.saturating_sub(start.elapsed());
         if remaining.is_zero() || receiver.recv_timeout(remaining).is_err() {
-            return Err(ClientError::ServerError(PulseError::Timeout));
+            return None;
         }
+    }
+}
+
+/// A stream creation reply carries ownership of the server stream. If the
+/// caller times out, finish receiving that handle and drop it to send Delete.
+#[derive(Debug)]
+pub struct StreamRequests {
+    pending: Mutex<Vec<Weak<()>>>,
+    closed: Shared<oneshot::Receiver<()>>,
+    _close_on_drop: oneshot::Sender<()>,
+}
+
+impl StreamRequests {
+    pub(super) fn new() -> Self {
+        let (close, closed) = oneshot::channel();
+        Self {
+            pending: Mutex::default(),
+            closed: closed.shared(),
+            _close_on_drop: close,
+        }
+    }
+
+    pub(super) fn create<T>(
+        &self,
+        request: impl Future<Output = Result<T, ClientError>> + Send + 'static,
+        timeout: Duration,
+    ) -> Result<T, ClientError> {
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.retain(|lease| lease.strong_count() != 0);
+            if !pending.is_empty() {
+                return Err(ClientError::ServerError(PulseError::Busy));
+            }
+        }
+        let mut request = Box::pin(request);
+        if let Some(reply) = poll_for(request.as_mut(), timeout) {
+            return reply;
+        }
+        // Retries on this connection wait for the outstanding replies. Healthy
+        // connections create no cleanup threads and independent streams can open concurrently.
+        let lease = Arc::new(());
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::downgrade(&lease));
+        let closed = self.closed.clone();
+        std::thread::Builder::new()
+            .name("cpal-pulse-cleanup".into())
+            .spawn(move || {
+                drop(futures::executor::block_on(select(request, closed)));
+                drop(lease);
+            })?;
+        Err(ClientError::ServerError(PulseError::Timeout))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_stream_reply_is_received_and_dropped_after_timeout() {
+        struct StreamHandle(mpsc::Sender<()>);
+        impl Drop for StreamHandle {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let requests = StreamRequests::new();
+        let (server, reply) = oneshot::channel();
+        let (deleted, observed) = mpsc::channel();
+        let create = async move { reply.await.map_err(|_| ClientError::Disconnected) };
+        assert!(matches!(
+            requests.create(create, Duration::ZERO),
+            Err(ClientError::ServerError(PulseError::Timeout))
+        ));
+        assert!(matches!(
+            requests.create(std::future::ready(Ok(())), Duration::ZERO),
+            Err(ClientError::ServerError(PulseError::Busy))
+        ));
+        assert!(server.send(StreamHandle(deleted)).is_ok());
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn dropping_connection_releases_a_permanently_stalled_creation() {
+        let requests = StreamRequests::new();
+        let (server, reply) = oneshot::channel::<()>();
+        let create = async move { reply.await.map_err(|_| ClientError::Disconnected) };
+        assert!(requests.create(create, Duration::ZERO).is_err());
+        drop(requests);
+        let (done, observed) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut server = server;
+            futures::executor::block_on(server.cancellation());
+            let _ = done.send(());
+        });
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
 
     #[test]
     fn stalled_request_times_out_and_a_woken_request_completes() {
