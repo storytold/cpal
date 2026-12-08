@@ -7,8 +7,9 @@ use std::{
     time::Duration,
 };
 
-use futures::executor::block_on;
+mod request;
 use pulseaudio::protocol;
+use request::wait;
 
 mod stream;
 
@@ -165,9 +166,10 @@ impl HostTrait for Host {
     }
 
     fn devices(&self) -> Result<Self::Devices, Error> {
-        let sinks = block_on(self.client.list_sinks()).context("Failed to list sinks")?;
+        let sinks = wait(self.client.list_sinks(), INIT_TIMEOUT).context("Failed to list sinks")?;
 
-        let sources = block_on(self.client.list_sources()).context("Failed to list sources")?;
+        let sources =
+            wait(self.client.list_sources(), INIT_TIMEOUT).context("Failed to list sources")?;
 
         Ok(sinks
             .into_iter()
@@ -184,9 +186,10 @@ impl HostTrait for Host {
     }
 
     fn default_input_device(&self) -> Option<Self::Device> {
-        let source_info = block_on(
+        let source_info = wait(
             self.client
                 .source_info_by_name(protocol::DEFAULT_SOURCE.to_owned()),
+            INIT_TIMEOUT,
         )
         .ok()?;
 
@@ -197,9 +200,10 @@ impl HostTrait for Host {
     }
 
     fn default_output_device(&self) -> Option<Self::Device> {
-        let sink_info = block_on(
+        let sink_info = wait(
             self.client
                 .sink_info_by_name(protocol::DEFAULT_SINK.to_owned()),
+            INIT_TIMEOUT,
         )
         .ok()?;
 
@@ -377,29 +381,13 @@ impl DeviceTrait for Device {
         // to a different source, pulling `capture` backward.
         let data_callback = crate::host::monotonic_input_callback(data_callback);
         let client = client.clone();
-        let stream = if let Some(dur) = timeout {
-            // Run stream creation on a thread so we can bound the wait. If the PulseAudio server
-            // is hung, `create_record_stream` would block forever.
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                tx.send(stream::Stream::new_record(
-                    client,
-                    params,
-                    data_callback,
-                    error_callback,
-                ))
-                .ok();
-            });
-            match rx.recv_timeout(dur) {
-                Ok(result) => result,
-                Err(_) => Err(Error::with_message(
-                    ErrorKind::DeviceNotAvailable,
-                    "Stream creation timed out",
-                )),
-            }
-        } else {
-            stream::Stream::new_record(client, params, data_callback, error_callback)
-        }?;
+        let stream = stream::Stream::new_record(
+            client,
+            params,
+            data_callback,
+            error_callback,
+            timeout.unwrap_or(INIT_TIMEOUT),
+        )?;
         stream.signal_ready();
         Ok(stream)
     }
@@ -472,29 +460,13 @@ impl DeviceTrait for Device {
         // to a different sink, pulling `playback` backward.
         let data_callback = crate::host::monotonic_output_callback(data_callback);
         let client = client.clone();
-        let stream = if let Some(dur) = timeout {
-            // Run stream creation on a thread so we can bound the wait. If the PulseAudio server
-            // is hung, `create_playback_stream` would block forever.
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                tx.send(stream::Stream::new_playback(
-                    client,
-                    params,
-                    data_callback,
-                    error_callback,
-                ))
-                .ok();
-            });
-            match rx.recv_timeout(dur) {
-                Ok(result) => result,
-                Err(_) => Err(Error::with_message(
-                    ErrorKind::DeviceNotAvailable,
-                    "Stream creation timed out",
-                )),
-            }
-        } else {
-            stream::Stream::new_playback(client, params, data_callback, error_callback)
-        }?;
+        let stream = stream::Stream::new_playback(
+            client,
+            params,
+            data_callback,
+            error_callback,
+            timeout.unwrap_or(INIT_TIMEOUT),
+        )?;
         stream.signal_ready();
         Ok(stream)
     }

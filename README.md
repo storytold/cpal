@@ -19,7 +19,8 @@ For higher-level audio playback and capture, consider [Rodio](https://github.com
 | Platform | Default Backend | Optional Backends |
 | -------- | --------------- | ----------------- |
 | Android | AAudio | - |
-| BSD | ALSA | JACK, PipeWire, PulseAudio |
+| DragonFly BSD, NetBSD | ALSA | JACK, PipeWire, PulseAudio |
+| FreeBSD (Storytold fork) | Enable `pulseaudio` for a desktop session | JACK, PipeWire |
 | iOS | CoreAudio | - |
 | Linux | ALSA | JACK, PipeWire, PulseAudio |
 | macOS | CoreAudio | JACK |
@@ -30,9 +31,9 @@ For higher-level audio playback and capture, consider [Rodio](https://github.com
 
 ## Linux Build Dependencies
 
-On Linux, building cpal requires the ALSA development files: `libasound2-dev` on Debian and Ubuntu, `alsa-lib-devel` on Fedora.
+On Linux, building the default ALSA backend requires the ALSA development files: `libasound2-dev` on Debian and Ubuntu, `alsa-lib-devel` on Fedora.
 
-ALSA is needed even when using JACK, PipeWire, or PulseAudio.
+Use `default-features = false` to build a Linux client using only an explicitly enabled backend. On FreeBSD this fork omits ALSA even when another dependency enables default features.
 
 The optional `realtime-dbus` feature additionally requires `libdbus-1-dev` (Debian/Ubuntu) or `dbus-devel` (Fedora). See [ALSA Real-Time Priority Promotion](#alsa-real-time-priority-promotion).
 
@@ -67,7 +68,7 @@ The `audioworklet` backend additionally requires `-Zbuild-std` with atomics supp
 | `custom` | All | User-defined backend implementations for audio systems not natively supported by CPAL. See `examples/custom.rs`. |
 | `jack` | Linux, BSD, macOS, Windows | JACK Audio Connection Kit backend for pro-audio routing and inter-application connectivity. Requires `libjack-jackd2-dev` (Debian/Ubuntu) or `jack-devel` (Fedora). |
 | `pipewire` | Linux, BSD | PipeWire media server backend. Requires `libpipewire-0.3-dev` (Debian/Ubuntu) or `pipewire-devel` (Fedora). |
-| `pulseaudio` | Linux, BSD | PulseAudio sound server backend. Requires `libpulse-dev` (Debian/Ubuntu) or `pulseaudio-libs-devel` (Fedora). |
+| `pulseaudio` | Linux, BSD | PulseAudio sound server backend. The Rust client connects directly to the session’s server. |
 | `realtime` | Android, Windows | Raises the audio callback thread to real-time or high-priority scheduling for lower latency. |
 | `realtime-dbus` | Linux | Uses `rtkit` via D-Bus for RT scheduling on Linux desktop systems. Implies `realtime` on all platforms. Requires `libdbus-1-dev` on Linux. |
 | `wasm-bindgen` | WebAssembly (`wasm32-unknown-unknown`) | Web Audio API backend for browser-based audio; required for any WebAssembly audio support. See the `wasm-beep` example. |

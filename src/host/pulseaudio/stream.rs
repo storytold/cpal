@@ -11,8 +11,12 @@ use portable_atomic::AtomicU64;
 #[cfg(target_has_atomic = "64")]
 use std::sync::atomic::AtomicU64;
 
-use futures::executor::block_on;
+use super::{wait, INIT_TIMEOUT};
 use futures::FutureExt as _;
+use futures::{
+    executor::block_on,
+    future::{AbortHandle, Abortable},
+};
 use pulseaudio::{protocol, AsPlaybackSource};
 
 use crate::{
@@ -61,6 +65,7 @@ enum StreamInner {
 
 pub struct Stream {
     inner: StreamInner,
+    driver: Option<AbortHandle>,
     workers: Vec<std::thread::JoinHandle<()>>,
     latch: Latch,
 }
@@ -81,6 +86,10 @@ impl Drop for Stream {
             }
         }
 
+        if let Some(driver) = self.driver.take() {
+            driver.abort();
+        }
+
         // Unpark the threads in case they're sleeping.
         self.signal_ready();
 
@@ -99,12 +108,12 @@ impl StreamTrait for Stream {
     fn play(&self) -> Result<(), Error> {
         match &self.inner {
             StreamInner::Playback(stream, _, handle) => {
-                block_on(stream.uncork()).map_err(Error::from)?;
+                wait(stream.uncork(), INIT_TIMEOUT).map_err(Error::from)?;
                 handle.notify();
             }
             StreamInner::Record(stream, _, handle) => {
-                block_on(stream.uncork()).map_err(Error::from)?;
-                block_on(stream.started()).map_err(Error::from)?;
+                wait(stream.uncork(), INIT_TIMEOUT).map_err(Error::from)?;
+                wait(stream.started(), INIT_TIMEOUT).map_err(Error::from)?;
                 handle.notify();
             }
         }
@@ -113,8 +122,8 @@ impl StreamTrait for Stream {
 
     fn pause(&self) -> Result<(), Error> {
         let res = match &self.inner {
-            StreamInner::Playback(stream, _, _) => block_on(stream.cork()),
-            StreamInner::Record(stream, _, _) => block_on(stream.cork()),
+            StreamInner::Playback(stream, _, _) => wait(stream.cork(), INIT_TIMEOUT),
+            StreamInner::Record(stream, _, _) => wait(stream.cork(), INIT_TIMEOUT),
         };
         res.map_err(Error::from)?;
         match &self.inner {
@@ -154,6 +163,7 @@ impl Stream {
         params: protocol::PlaybackStreamParams,
         mut data_callback: D,
         error_callback: E,
+        timeout: Duration,
     ) -> Result<Self, Error>
     where
         D: FnMut(&mut Data, &OutputCallbackInfo) + Send + 'static,
@@ -240,8 +250,11 @@ impl Stream {
             buf.len()
         };
 
-        let stream = block_on(client.create_playback_stream(params, callback.as_playback_source()))
-            .map_err(Error::from)?;
+        let stream = wait(
+            client.create_playback_stream(params, callback.as_playback_source()),
+            timeout,
+        )
+        .map_err(Error::from)?;
 
         // Share the error callback between the worker and latency threads so
         // both can surface errors to the user.
@@ -258,9 +271,10 @@ impl Stream {
         let mut latch = Latch::new();
         let waiter_driver = latch.waiter();
 
+        let (driver, registration) = AbortHandle::new_pair();
         let driver_handle = std::thread::spawn(move || {
             waiter_driver.wait();
-            if let Err(e) = block_on(stream_clone.play_all()) {
+            if let Ok(Err(e)) = block_on(Abortable::new(stream_clone.play_all(), registration)) {
                 // A server playback error is expected when the client
                 // closes their stream. No need to report it back to
                 // the client.
@@ -284,7 +298,7 @@ impl Stream {
                     break;
                 }
 
-                let timing_info = match block_on(stream_clone.timing_info()) {
+                let timing_info = match wait(stream_clone.timing_info(), INIT_TIMEOUT) {
                     Ok(timing_info) => timing_info,
                     Err(e) => {
                         emit_error(&error_callback, Error::from(e));
@@ -318,6 +332,7 @@ impl Stream {
         latch.add_thread(latency_handle.thread().clone());
         Ok(Self {
             inner: StreamInner::Playback(stream, start, handle),
+            driver: Some(driver),
             workers: vec![driver_handle, latency_handle],
             latch,
         })
@@ -328,6 +343,7 @@ impl Stream {
         params: protocol::RecordStreamParams,
         mut data_callback: D,
         mut error_callback: E,
+        timeout: Duration,
     ) -> Result<Self, Error>
     where
         D: FnMut(&Data, &InputCallbackInfo) + Send + 'static,
@@ -399,7 +415,7 @@ impl Stream {
         };
 
         let stream =
-            block_on(client.create_record_stream(params, callback)).map_err(Error::from)?;
+            wait(client.create_record_stream(params, callback), timeout).map_err(Error::from)?;
 
         // Spawn a thread to monitor the stream's latency in a loop.
         let cancel_thread = handle.cancel.clone();
@@ -420,7 +436,7 @@ impl Stream {
                     break;
                 }
 
-                let timing_info = match block_on(stream_clone.timing_info()) {
+                let timing_info = match wait(stream_clone.timing_info(), INIT_TIMEOUT) {
                     Ok(timing_info) => timing_info,
                     Err(e) => {
                         error_callback(Error::from(e));
@@ -453,6 +469,7 @@ impl Stream {
         latch.add_thread(latency_handle.thread().clone());
         Ok(Self {
             inner: StreamInner::Record(stream, start, handle),
+            driver: None,
             workers: vec![latency_handle],
             latch,
         })
