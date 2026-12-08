@@ -11,8 +11,12 @@ use portable_atomic::AtomicU64;
 #[cfg(target_has_atomic = "64")]
 use std::sync::atomic::AtomicU64;
 
-use super::{wait, INIT_TIMEOUT};
-use futures::FutureExt as _;
+use super::{request::StreamRequests, wait, INIT_TIMEOUT};
+use futures::{
+    channel::oneshot,
+    future::{select, Either},
+    FutureExt as _,
+};
 use futures::{
     executor::block_on,
     future::{AbortHandle, Abortable},
@@ -66,6 +70,8 @@ enum StreamInner {
 pub struct Stream {
     inner: StreamInner,
     driver: Option<AbortHandle>,
+    _requests: Arc<StreamRequests>,
+    cancel_latency: Option<oneshot::Sender<()>>,
     workers: Vec<std::thread::JoinHandle<()>>,
     latch: Latch,
 }
@@ -86,6 +92,7 @@ impl Drop for Stream {
             }
         }
 
+        self.cancel_latency.take();
         if let Some(driver) = self.driver.take() {
             driver.abort();
         }
@@ -160,6 +167,7 @@ impl StreamTrait for Stream {
 impl Stream {
     pub fn new_playback<D, E>(
         client: pulseaudio::Client,
+        requests: Arc<StreamRequests>,
         params: protocol::PlaybackStreamParams,
         mut data_callback: D,
         error_callback: E,
@@ -250,11 +258,16 @@ impl Stream {
             buf.len()
         };
 
-        let stream = wait(
-            client.create_playback_stream(params, callback.as_playback_source()),
-            timeout,
-        )
-        .map_err(Error::from)?;
+        let stream = requests
+            .create(
+                async move {
+                    client
+                        .create_playback_stream(params, callback.as_playback_source())
+                        .await
+                },
+                timeout,
+            )
+            .map_err(Error::from)?;
 
         // Share the error callback between the worker and latency threads so
         // both can surface errors to the user.
@@ -291,6 +304,7 @@ impl Stream {
         let poll_clone = last_poll_micros.clone();
 
         let waiter_latency = latch.waiter();
+        let (cancel_latency, mut cancelled) = oneshot::channel();
         let latency_handle = std::thread::spawn(move || {
             waiter_latency.wait();
             loop {
@@ -298,7 +312,11 @@ impl Stream {
                     break;
                 }
 
-                let timing_info = match wait(stream_clone.timing_info(), INIT_TIMEOUT) {
+                let reply = std::pin::pin!(stream_clone.timing_info());
+                let Either::Left((result, _)) = block_on(select(reply, &mut cancelled)) else {
+                    break;
+                };
+                let timing_info = match result {
                     Ok(timing_info) => timing_info,
                     Err(e) => {
                         emit_error(&error_callback, Error::from(e));
@@ -333,6 +351,8 @@ impl Stream {
         Ok(Self {
             inner: StreamInner::Playback(stream, start, handle),
             driver: Some(driver),
+            _requests: requests,
+            cancel_latency: Some(cancel_latency),
             workers: vec![driver_handle, latency_handle],
             latch,
         })
@@ -340,6 +360,7 @@ impl Stream {
 
     pub fn new_record<D, E>(
         client: pulseaudio::Client,
+        requests: Arc<StreamRequests>,
         params: protocol::RecordStreamParams,
         mut data_callback: D,
         mut error_callback: E,
@@ -414,8 +435,12 @@ impl Stream {
             cvar.notify_one();
         };
 
-        let stream =
-            wait(client.create_record_stream(params, callback), timeout).map_err(Error::from)?;
+        let stream = requests
+            .create(
+                async move { client.create_record_stream(params, callback).await },
+                timeout,
+            )
+            .map_err(Error::from)?;
 
         // Spawn a thread to monitor the stream's latency in a loop.
         let cancel_thread = handle.cancel.clone();
@@ -429,6 +454,7 @@ impl Stream {
         let mut latch = Latch::new();
         let waiter_latency = latch.waiter();
 
+        let (cancel_latency, mut cancelled) = oneshot::channel();
         let latency_handle = std::thread::spawn(move || {
             waiter_latency.wait();
             loop {
@@ -436,7 +462,11 @@ impl Stream {
                     break;
                 }
 
-                let timing_info = match wait(stream_clone.timing_info(), INIT_TIMEOUT) {
+                let reply = std::pin::pin!(stream_clone.timing_info());
+                let Either::Left((result, _)) = block_on(select(reply, &mut cancelled)) else {
+                    break;
+                };
+                let timing_info = match result {
                     Ok(timing_info) => timing_info,
                     Err(e) => {
                         error_callback(Error::from(e));
@@ -470,6 +500,8 @@ impl Stream {
         Ok(Self {
             inner: StreamInner::Record(stream, start, handle),
             driver: None,
+            _requests: requests,
+            cancel_latency: Some(cancel_latency),
             workers: vec![latency_handle],
             latch,
         })
