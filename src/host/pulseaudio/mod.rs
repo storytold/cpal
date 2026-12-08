@@ -133,14 +133,25 @@ pub struct Host {
 
 impl Host {
     pub fn new() -> Result<Self, Error> {
-        // `Client::from_env` does a blocking auth handshake with no socket timeout. If this never
-        // returns, fall through to the next host with no other option than to leak the thread.
+        // Keep synchronous connection and authentication off the calling thread.
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let name = CString::new(format!("cpal-pulseaudio-{}", std::process::id())).unwrap();
-            let _ = tx.send(pulseaudio::Client::from_env(&name));
+            let connect = || -> Result<_, pulseaudio::ClientError> {
+                let path = pulseaudio::socket_path_from_env()
+                    .ok_or(pulseaudio::ClientError::ServerUnavailable)?;
+                let socket = std::os::unix::net::UnixStream::connect(path)?;
+                socket.set_read_timeout(Some(INIT_TIMEOUT))?;
+                socket.set_write_timeout(Some(INIT_TIMEOUT))?;
+                let requests = StreamRequests::new(socket.try_clone()?);
+                let cookie =
+                    pulseaudio::cookie_path_from_env().and_then(|path| std::fs::read(path).ok());
+                let name = CString::new(format!("cpal-pulseaudio-{}", std::process::id())).unwrap();
+                let client = pulseaudio::Client::new_unix(&name, socket, cookie)?;
+                Ok((client, requests))
+            };
+            let _ = tx.send(connect());
         });
-        let client = rx
+        let (client, requests) = rx
             .recv_timeout(INIT_TIMEOUT)
             .map_err(|err| match err {
                 mpsc::RecvTimeoutError::Timeout => Error::with_message(
@@ -156,7 +167,7 @@ impl Host {
 
         Ok(Self {
             client,
-            requests: Arc::new(StreamRequests::new()),
+            requests: Arc::new(requests),
         })
     }
 }

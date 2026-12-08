@@ -1,5 +1,7 @@
 use std::{
     future::Future,
+    net::Shutdown,
+    os::unix::net::UnixStream,
     pin::Pin,
     sync::{mpsc, Arc, Mutex, Weak},
     task::{Context, Poll},
@@ -54,15 +56,24 @@ fn poll_for<F: Future>(mut request: Pin<&mut F>, timeout: Duration) -> Option<F:
 /// caller times out, finish receiving that handle and drop it to send Delete.
 #[derive(Debug)]
 pub struct StreamRequests {
+    socket: UnixStream,
     pending: Mutex<Vec<Weak<()>>>,
     closed: Shared<oneshot::Receiver<()>>,
     _close_on_drop: oneshot::Sender<()>,
 }
 
+impl Drop for StreamRequests {
+    fn drop(&mut self) {
+        // Dropping the last client sender does not wake a reactor blocked in poll.
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
+
 impl StreamRequests {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(socket: UnixStream) -> Self {
         let (close, closed) = oneshot::channel();
         Self {
+            socket,
             pending: Mutex::default(),
             closed: closed.shared(),
             _close_on_drop: close,
@@ -108,6 +119,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn last_connection_owner_wakes_reactor_on_idle_socket() {
+        use std::io::Read;
+        let (socket, mut server) = UnixStream::pair().unwrap();
+        let _reactor_socket = socket.try_clone().unwrap();
+        let owner = Arc::new(StreamRequests::new(socket));
+        let device = owner.clone();
+        drop(owner);
+        server.set_nonblocking(true).unwrap();
+        let mut byte = [0];
+        assert_eq!(
+            server.read(&mut byte).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(device);
+        assert_eq!(server.read(&mut byte).unwrap(), 0);
+    }
+
+    #[test]
     fn late_stream_reply_is_received_and_dropped_after_timeout() {
         struct StreamHandle(mpsc::Sender<()>);
         impl Drop for StreamHandle {
@@ -115,7 +144,8 @@ mod tests {
                 let _ = self.0.send(());
             }
         }
-        let requests = StreamRequests::new();
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let requests = StreamRequests::new(socket);
         let (server, reply) = oneshot::channel();
         let (deleted, observed) = mpsc::channel();
         let create = async move { reply.await.map_err(|_| ClientError::Disconnected) };
@@ -133,7 +163,8 @@ mod tests {
 
     #[test]
     fn dropping_connection_releases_a_permanently_stalled_creation() {
-        let requests = StreamRequests::new();
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let requests = StreamRequests::new(socket);
         let (server, reply) = oneshot::channel::<()>();
         let create = async move { reply.await.map_err(|_| ClientError::Disconnected) };
         assert!(requests.create(create, Duration::ZERO).is_err());
