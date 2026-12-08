@@ -1,8 +1,13 @@
 #[cfg(any(
-    target_os = "linux",
-    target_os = "dragonfly",
-    target_os = "freebsd",
-    target_os = "netbsd",
+    all(
+        any(feature = "alsa", feature = "pipewire"),
+        any(
+            target_os = "linux",
+            target_os = "dragonfly",
+            target_os = "freebsd",
+            target_os = "netbsd"
+        )
+    ),
     target_os = "windows",
     target_vendor = "apple",
     target_os = "android",
@@ -21,6 +26,7 @@ pub(crate) mod aaudio;
     target_os = "freebsd",
     target_os = "netbsd"
 ))]
+#[cfg(feature = "alsa")]
 pub(crate) mod alsa;
 
 #[cfg(all(windows, feature = "asio"))]
@@ -88,10 +94,15 @@ pub(crate) mod custom;
 
 #[cfg(not(any(
     windows,
-    target_os = "linux",
-    target_os = "dragonfly",
-    target_os = "freebsd",
-    target_os = "netbsd",
+    all(
+        feature = "alsa",
+        any(
+            target_os = "linux",
+            target_os = "dragonfly",
+            target_os = "freebsd",
+            target_os = "netbsd"
+        )
+    ),
     target_vendor = "apple",
     target_os = "android",
     all(
@@ -230,10 +241,15 @@ pub(crate) use error_emit::try_emit_error;
 
 /// Convert a frame count at a given sample rate to a [`std::time::Duration`].
 #[cfg(any(
-    target_os = "linux",
-    target_os = "dragonfly",
-    target_os = "freebsd",
-    target_os = "netbsd",
+    all(
+        any(feature = "alsa", feature = "pipewire", feature = "jack"),
+        any(
+            target_os = "linux",
+            target_os = "dragonfly",
+            target_os = "freebsd",
+            target_os = "netbsd"
+        )
+    ),
     target_os = "windows",
     target_vendor = "apple",
     feature = "audioworklet",
