@@ -384,6 +384,19 @@ struct DriverEventCallback(Arc<dyn Fn(AsioDriverEvent) -> bool + Send + Sync>);
 static DRIVER_EVENT_CALLBACKS: Mutex<Vec<(DriverEventCallbackId, DriverEventCallback)>> =
     Mutex::new(Vec::new());
 
+/// A zeroed [`ai::ASIODriverInfo`] with `asioVersion` set for `ASIOInit`.
+///
+/// The ASIO SDK expects the application to allocate the struct, zero it and set
+/// `asioVersion` to the newest ASIO version it supports before calling `ASIOInit`.
+/// Passing uninitialised memory lets whatever bytes happen to be on the stack reach
+/// the driver, which pickier drivers reject during initialisation.
+fn driver_info_for_init() -> std::mem::MaybeUninit<ai::ASIODriverInfo> {
+    let mut info = std::mem::MaybeUninit::<ai::ASIODriverInfo>::zeroed();
+    // SAFETY: `info` holds a valid, properly aligned `ASIODriverInfo` from `zeroed`.
+    unsafe { (*info.as_mut_ptr()).asioVersion = 2 };
+    info
+}
+
 impl Asio {
     /// Initialise the ASIO API.
     pub fn new() -> Self {
@@ -465,7 +478,7 @@ impl Asio {
         // Make owned CString to send to load driver
         let driver_name_cstring =
             CString::new(driver_name).map_err(|_| LoadDriverError::LoadDriverFailed)?;
-        let mut driver_info = std::mem::MaybeUninit::<ai::ASIODriverInfo>::uninit();
+        let mut driver_info = driver_info_for_init();
 
         unsafe {
             match ai::load_asio_driver(driver_name_cstring.as_ptr() as *mut c_char) {
@@ -640,7 +653,7 @@ impl Driver {
                 if !ai::load_asio_driver(name_cstring.as_ptr() as *mut c_char) {
                     return Err(AsioError::NoDrivers);
                 }
-                let mut driver_info = std::mem::MaybeUninit::<ai::ASIODriverInfo>::uninit();
+                let mut driver_info = driver_info_for_init();
                 asio_result!(ai::ASIOInit(driver_info.as_mut_ptr()))?;
             }
             *state = DriverState::Initialized;
@@ -1347,4 +1360,18 @@ fn check_type_sizes() {
         std::mem::size_of::<AsioTime>(),
         std::mem::size_of::<ai::ASIOTime>()
     );
+}
+
+/// `ASIOInit` must receive a zeroed `ASIODriverInfo` with `asioVersion` set; garbage
+/// fields make some drivers fail initialisation.
+#[test]
+fn driver_info_for_init_is_zeroed_with_the_supported_asio_version() {
+    let info = driver_info_for_init();
+    // SAFETY: `info` came from `MaybeUninit::zeroed`, so every byte is initialised.
+    let info = unsafe { info.assume_init() };
+    assert_eq!(info.asioVersion, 2);
+    assert_eq!(info.driverVersion, 0);
+    assert!(info.name.iter().all(|&b| b == 0));
+    assert!(info.errorMessage.iter().all(|&b| b == 0));
+    assert!(info.sysRef.is_null());
 }
